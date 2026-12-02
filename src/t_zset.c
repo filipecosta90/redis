@@ -2990,13 +2990,19 @@ static_assert(ZINTER_BATCH <= ZBT_SCORE_BATCH_SIZE, "Batch too large");
  * set-membership lookup, so a set on its own buys nothing: require at least
  * one B+ tree, otherwise the per-member hash below would be computed and never
  * read. What a set does gain is the right to stand next to B+ tree inputs
- * without forcing the whole command back onto the member-by-member path. */
-static int zinterCanBatch(zsetopsrc *src, long setnum) {
+ * without forcing the whole command back onto the member-by-member path.
+ *
+ * Reports through *has_set whether any input is a set at all. This walk already
+ * visits every input, so the answer is free here, and it keeps the set probe
+ * out of the probe loop entirely when no input is a set -- which is every
+ * command shape that could batch before this path learned about sets. */
+static int zinterCanBatch(zsetopsrc *src, long setnum, int *has_set) {
     long btrees = 0;
+    int sets = 0;
     for (long j = 1; j < setnum; j++) {
         if (src[j].subject == NULL || src[j].subject == src[0].subject)
             return 0;
-        if (src[j].type == OBJ_SET) continue;
+        if (src[j].type == OBJ_SET) { sets = 1; continue; }
         if (src[j].type != OBJ_ZSET ||
             src[j].encoding != OBJ_ENCODING_BTREE)
         {
@@ -3004,6 +3010,7 @@ static int zinterCanBatch(zsetopsrc *src, long setnum) {
         }
         btrees++;
     }
+    *has_set = sets;
     return btrees > 0;
 }
 
@@ -3430,12 +3437,13 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
         for (j = 1; j < setnum && single_input; j++)
             single_input = src[j].subject == src[0].subject;
 
+        int has_set = 0;
         if (single_input) {
             cardinality = zuiLength(&src[0]);
             if (limit && cardinality > (unsigned long)limit)
                 cardinality = (unsigned long)limit;
         } else if (zuiLength(&src[0]) > 0 &&
-                   zinterCanBatch(src, setnum)) {
+                   zinterCanBatch(src, setnum, &has_set)) {
             /* Look up a batch of members in one input at a time, so that the
              * independent lookups can overlap. Members absent from an input
              * are dropped from the batch before the next input, like the
@@ -3468,7 +3476,11 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                 if (n < room) done = 1;
                 unsigned int alive = n ? (1U << n) - 1 : 0;
                 for (j = 1; j < setnum && alive; j++) {
-                    if (src[j].type == OBJ_SET) {
+                    /* has_set is loop invariant and 0 for every shape that
+                     * could batch before sets were allowed here, so those keep
+                     * the set probe off their path: the src[j].type load and
+                     * its compare both sit behind this test. */
+                    if (has_set && src[j].type == OBJ_SET) {
                         /* There is no batched set-membership lookup, so probe
                          * the members still alive one at a time. Every member
                          * of a set scores 1.0, as in zuiFind(). */
