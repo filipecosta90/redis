@@ -1180,10 +1180,30 @@ start_server {tags {"zset"}} {
             assert_equal $card [llength [r zinter 3 sa{t} za{t} zb{t}]]
             # A set after the first input rides along with the B+ trees
             # instead of forcing the whole command onto the member-by-member
-            # loop. The member-by-member path is covered separately, by the
-            # listpack arm of "ZINTER/ZINTERCARD with a set input" below.
+            # loop.
             r sadd sa{t} {*}[r zrange zc{t} 0 -1]
             assert_equal [r zcard zb{t}] [r zintercard 3 zb{t} sa{t} za{t}]
+            # The same hostile data on the member-by-member path, which this
+            # shape used to take before a set was allowed to ride along. A
+            # listpack-encoded input makes zinterCanBatch() reject, so the
+            # removals, the inf scores and the weights above keep covering
+            # both paths rather than only the batched one. za/zb/zc are too
+            # large to be listpacks at the default limit, so raise it just
+            # long enough to build one -- the encoding does not change back
+            # when the limit does.
+            set lpmax [lindex [r config get zset-max-listpack-entries] 1]
+            set lpval [lindex [r config get zset-max-listpack-value] 1]
+            r config set zset-max-listpack-entries 1024
+            r config set zset-max-listpack-value 64
+            r del zlp{t}
+            foreach {member score} [r zrange zb{t} 0 -1 withscores] {
+                r zadd zlp{t} $score $member
+            }
+            r config set zset-max-listpack-entries $lpmax
+            r config set zset-max-listpack-value $lpval
+            assert_encoding listpack zlp{t}
+            assert_equal [r zcard zb{t}] \
+                [r zintercard 4 zb{t} sa{t} za{t} zlp{t}]
         }
 
         test "ZINTERCARD with illegal arguments" {
@@ -4006,10 +4026,36 @@ start_server {tags {"zset"}} {
             # reject it under both encodings and the replies must still match.
             lappend got [r zintercard 2 z1{t} sint{t}]
             lappend got [r zinter 2 z1{t} sint{t} withscores]
+
+            # src[0] holding integers is the only way a member reaches the
+            # probe as an integer printed into zsetopval._buf, which is the
+            # one case that hands an intset the integer back instead of the
+            # string. Every query above iterates a sorted set whose members
+            # arrive as strings, so without these the shortcut is unreachable.
+            for {set i 0} {$i < 30} {incr i 2} {r sadd ssrc{t} $i}
+            assert_encoding intset ssrc{t}
+            for {set i 0} {$i < 300} {incr i 3} {r sadd sint2{t} $i}
+            assert_encoding intset sint2{t}
+            # ssrc is the smallest input, so it is src[0] and is iterated.
+            set intcard [r zintercard 3 ssrc{t} sint2{t} z2{t}]
+            lappend got $intcard
+            lappend got [r zinter 3 ssrc{t} sint2{t} z2{t} withscores]
+            # Same integer members, but probed against sets that are not
+            # intsets: those must take the printed string, not the integer.
+            lappend got [r zintercard 3 ssrc{t} slp{t} z2{t}]
+            lappend got [r zintercard 3 ssrc{t} sht{t} z2{t}]
+            # Pin both cardinalities here, where the query is in view, rather
+            # than by index into $got. z1 is 0..49, sint is the even numbers
+            # below 200 and z2 is 0..299, so the first intersection is the 25
+            # even members of 0..49. ssrc is the 15 even numbers below 30 and
+            # sint2 is every third number below 300, so they agree on the
+            # multiples of 6 below 30 -- 0 6 12 18 24 -- all of them in z2.
+            # Without these the test only says the two paths agree, which an
+            # empty reply on both sides would also satisfy.
+            assert_equal 25 [lindex $got 0]
+            assert_equal 5 $intcard
             lappend replies $got
         }
         assert_equal [lindex $replies 0] [lindex $replies 1]
-        # The intersection must be non-trivial, or the test proves nothing.
-        assert {[lindex [lindex $replies 0] 0] > 8}
     }
 }

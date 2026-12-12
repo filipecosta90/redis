@@ -2909,6 +2909,23 @@ static inline uint32_t zuiMemberHash(zsetopval *val) {
     return val->hash;
 }
 
+/* Membership test for a set input. The member may be held as an sds (ele), as
+ * a string (estr/elen), or as an integer (ell), and all three arguments below
+ * are derived from the same val so they can never describe different members.
+ *
+ * When the member came from an integer, zuiBufferFromValue() printed it into
+ * val->_buf: hand an intset the integer back rather than make it parse the
+ * string we just printed. Every other encoding takes the string, which is
+ * what it would have had to build anyway. */
+static inline int zuiSetIsMember(zsetopsrc *op, zsetopval *val) {
+    char *str = val->ele ? val->ele : (char *)val->estr;
+    size_t len = val->ele ? sdslen(val->ele) : val->elen;
+    if (str == (char *)val->_buf && op->encoding == OBJ_ENCODING_INTSET)
+        str = NULL;
+    return setTypeIsMemberAux(op->subject, str, len, val->ell,
+                              val->ele != NULL);
+}
+
 /* Find value pointed to by val in the source pointer to by op. When found,
  * return 1 and store its score in *score, unless score is NULL. Return 0
  * otherwise. With 'reuse_hash', compute the member hash on first use and
@@ -2918,14 +2935,9 @@ int zuiFind(zsetopsrc *op, zsetopval *val, double *score, int reuse_hash) {
         return 0;
 
     if (op->type == OBJ_SET) {
-        char *str = val->ele ? val->ele : (char *)val->estr;
-        size_t len = val->ele ? sdslen(val->ele) : val->elen;
-        if (setTypeIsMemberAux(op->subject, str, len, val->ell, val->ele != NULL)) {
-            if (score) *score = 1.0;
-            return 1;
-        } else {
-            return 0;
-        }
+        if (!zuiSetIsMember(op, val)) return 0;
+        if (score) *score = 1.0;
+        return 1;
     } else if (op->type == OBJ_ZSET) {
         if (op->encoding == OBJ_ENCODING_BTREE) {
             zuiBufferFromValue(val);
@@ -3470,25 +3482,12 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                 for (j = 1; j < setnum && alive; j++) {
                     if (src[j].type == OBJ_SET) {
                         /* There is no batched set-membership lookup, so probe
-                         * the members still alive one at a time. Every member
-                         * of a set scores 1.0, as in zuiFind(). */
-                        int isi = src[j].subject->encoding ==
-                                  OBJ_ENCODING_INTSET;
+                         * the members still alive one at a time, through the
+                         * same helper the member-by-member loop uses. Every
+                         * member of a set scores 1.0. */
                         for (unsigned int rest = alive; rest; rest &= rest-1) {
                             unsigned int k = __builtin_ctz(rest);
-                            /* zuiMemberHash() above ran every member through
-                             * zuiBufferFromValue(), so ptrs[k] is never NULL
-                             * and aliases the source sds exactly when the
-                             * source kept one. A member that came from an
-                             * integer was printed into _buf: hand an intset
-                             * the integer back instead of making it parse the
-                             * string we just printed. */
-                            int wasint = batch[k].estr == batch[k]._buf;
-                            if (setTypeIsMemberAux(src[j].subject,
-                                    isi && wasint ? NULL : (char *)ptrs[k],
-                                    lens[k], batch[k].ell,
-                                    batch[k].ele != NULL))
-                            {
+                            if (zuiSetIsMember(&src[j], &batch[k])) {
                                 if (!cardinality_only) values[k] = 1.0;
                             } else {
                                 alive &= ~(1U << k);
