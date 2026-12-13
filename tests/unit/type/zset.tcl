@@ -4030,12 +4030,24 @@ start_server {tags {"zset"}} {
         # lookups. Run identical data and queries twice -- once with the
         # sorted sets as B+ trees (batched) and once as listpacks (which the
         # gate rejects, so the member-by-member loop runs) -- and require
-        # byte-identical replies. The set sits at j>=1 in every query, which
-        # is the position the gate newly admits.
+        # byte-identical replies.
+        #
+        # Differential alone cannot fail when the gate stops admitting sets:
+        # both arms then run the member-by-member loop and still agree. Nothing
+        # in the tree reports which path ran, so the replies below are also
+        # pinned to absolute values, which is what catches the two paths
+        # sharing a bug.
+        set old_zlp [lindex [r config get zset-max-listpack-entries] 1]
+        set old_sis [lindex [r config get set-max-intset-entries] 1]
+        set old_slp [lindex [r config get set-max-listpack-entries] 1]
         set replies {}
         foreach {enc maxlp} {btree 0 listpack 4096} {
             r flushall
             r config set zset-max-listpack-entries $maxlp
+            # Pin the set thresholds the encodings below depend on, instead of
+            # inheriting whatever an earlier test or --config left behind.
+            r config set set-max-intset-entries 512
+            r config set set-max-listpack-entries 128
 
             # z1 is the smallest input, so it is the one iterated.
             for {set i 0} {$i < 50} {incr i} {r zadd z1{t} $i $i}
@@ -4051,6 +4063,21 @@ start_server {tags {"zset"}} {
             assert_encoding listpack slp{t}
             for {set i 0} {$i < 200} {incr i} {r sadd sht{t} $i k$i}
             assert_encoding hashtable sht{t}
+
+            # Two sets small enough to be src[0] themselves. They are what
+            # drives the iterated member's *form*: an intset yields an integer
+            # with no string, so the probe must hand the integer back rather
+            # than the text it just printed; a hashtable set yields an sds.
+            # With a B+ tree zset beside them the gate still admits the shape.
+            for {set i 0} {$i < 40} {incr i 2} {r sadd sismall{t} $i}
+            assert_encoding intset sismall{t}
+            # String members, and more than set-max-listpack-entries of them,
+            # which is what makes this one a hashtable rather than an intset.
+            for {set i 0} {$i < 150} {incr i} {r sadd shsmall{t} k$i}
+            assert_encoding hashtable shsmall{t}
+            # The sorted-set partner for the string-member sets.
+            for {set i 0} {$i < 200} {incr i} {r zadd zk{t} $i k$i}
+            assert_encoding $enc zk{t}
 
             set got {}
             # Set at j=1, between two B+ trees -- the shape the gate admits.
@@ -4073,14 +4100,47 @@ start_server {tags {"zset"}} {
             lappend got [r zinter 3 z1{t} sht{t} z2{t} withscores]
             lappend got [r zinterstore dst{t} 3 z1{t} sint{t} z2{t}]
             lappend got [r zrange dst{t} 0 -1 withscores]
+            # z1 = 0..49, sint = even 0..198, z2 = 0..299, so the three-way
+            # intersection is the 25 even members 0..48.
+            assert_equal 25 [r zintercard 3 z1{t} sint{t} z2{t}]
+
+            # AGGREGATE COUNT takes the one zuiWeightedScore() branch that
+            # discards the set member's 1.0 and returns the weight.
+            lappend got [r zinter 3 z1{t} sint{t} z2{t} \
+                weights 2 3 4 aggregate count withscores]
+            # Non-finite and zero weights: the only way to reach the NaN clamp
+            # in zunionInterAggregate() with a set input scoring 1.0.
+            lappend got [r zinter 3 z1{t} sint{t} z2{t} \
+                weights inf 0 -inf aggregate sum withscores]
+            # src[0] is itself a set: an intset drives the integer form of the
+            # member, a hashtable set the sds form. Neither is reachable when
+            # src[0] is a B+ tree, which is every query above.
+            set c [r zintercard 3 sismall{t} sint{t} z2{t}]
+            # sismall = even 0..38, all 20 of them in sint and in z2.
+            assert_equal 20 $c
+            lappend got $c
+            lappend got [r zinter 3 sismall{t} sint{t} z2{t} withscores]
+            set c [r zintercard 3 shsmall{t} zk{t} sht{t}]
+            # shsmall = k0..k149, all 150 in zk (k0..k199) and sht (k0..k199).
+            assert_equal 150 $c
+            lappend got $c
+            lappend got [r zinter 3 shsmall{t} zk{t} sht{t} withscores]
+            # The iterated input is never looked up, so a key repeated as
+            # src[0] must keep the whole command off the batched path.
+            lappend got [r zintercard 3 sint{t} sint{t} z2{t}]
             # A set-only intersection: nothing to batch, so the gate must
             # reject it under both encodings and the replies must still match.
             lappend got [r zintercard 2 z1{t} sint{t}]
             lappend got [r zinter 2 z1{t} sint{t} withscores]
             lappend replies $got
         }
+        r config set zset-max-listpack-entries $old_zlp
+        r config set set-max-intset-entries $old_sis
+        r config set set-max-listpack-entries $old_slp
+
+        # The two arms must agree member for member and score for score. The
+        # absolute expectations asserted inside each arm above are what still
+        # has teeth when the two paths move together on a shared bug.
         assert_equal [lindex $replies 0] [lindex $replies 1]
-        # The intersection must be non-trivial, or the test proves nothing.
-        assert {[lindex [lindex $replies 0] 0] > 8}
     }
 }

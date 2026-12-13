@@ -2936,14 +2936,25 @@ static inline uint32_t zuiMemberHash(zsetopval *val) {
  * return 1 and store its score in *score, unless score is NULL. Return 0
  * otherwise. With 'reuse_hash', compute the member hash on first use and
  * cache it in 'val' for the other inputs. */
+/* Membership of 'val' in a set input. Both the member-by-member loop and the
+ * batched probe go through here: they must agree exactly, and deriving the
+ * string, its length and its sds-ness in one place is what makes that true. An
+ * intset would have to re-parse a number we had just printed, so hand it the
+ * integer back instead. */
+static inline int zuiSetIsMember(robj *set, zsetopval *val) {
+    char *str = val->ele ? val->ele : (char *)val->estr;
+    size_t len = val->ele ? sdslen(val->ele) : val->elen;
+    if (str == (char *)val->_buf && set->encoding == OBJ_ENCODING_INTSET)
+        str = NULL;
+    return setTypeIsMemberAux(set, str, len, val->ell, val->ele != NULL);
+}
+
 int zuiFind(zsetopsrc *op, zsetopval *val, double *score, int reuse_hash) {
     if (op->subject == NULL)
         return 0;
 
     if (op->type == OBJ_SET) {
-        char *str = val->ele ? val->ele : (char *)val->estr;
-        size_t len = val->ele ? sdslen(val->ele) : val->elen;
-        if (setTypeIsMemberAux(op->subject, str, len, val->ell, val->ele != NULL)) {
+        if (zuiSetIsMember(op->subject, val)) {
             if (score) *score = 1.0;
             return 1;
         } else {
@@ -3003,6 +3014,7 @@ static inline void zinterAddResult(zset *dstzset, zsetopval *val, double score,
 /* Members looked up together when intersecting B+ tree inputs. */
 #define ZINTER_BATCH 8
 static_assert(ZINTER_BATCH <= ZBT_SCORE_BATCH_SIZE, "Batch too large");
+static_assert(ZINTER_BATCH < 32, "Batch must fit an unsigned int bitmask");
 
 /* Batch only when every input after the first is a B+ tree or a set, and not
  * the input being iterated. The iterated input is never looked up: for a
@@ -3493,25 +3505,13 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                 for (j = 1; j < setnum && alive; j++) {
                     if (src[j].type == OBJ_SET) {
                         /* There is no batched set-membership lookup, so probe
-                         * the members still alive one at a time. Every member
-                         * of a set scores 1.0, as in zuiFind(). */
-                        int isi = src[j].subject->encoding ==
-                                  OBJ_ENCODING_INTSET;
+                         * the members still alive one at a time, through the
+                         * same helper the member-by-member loop uses. 'rest'
+                         * is a snapshot: clearing a bit in 'alive' below
+                         * cannot affect it. */
                         for (unsigned int rest = alive; rest; rest &= rest-1) {
                             unsigned int k = __builtin_ctz(rest);
-                            /* zuiMemberHash() above ran every member through
-                             * zuiBufferFromValue(), so ptrs[k] is never NULL
-                             * and aliases the source sds exactly when the
-                             * source kept one. A member that came from an
-                             * integer was printed into _buf: hand an intset
-                             * the integer back instead of making it parse the
-                             * string we just printed. */
-                            int wasint = batch[k].estr == batch[k]._buf;
-                            if (setTypeIsMemberAux(src[j].subject,
-                                    isi && wasint ? NULL : (char *)ptrs[k],
-                                    lens[k], batch[k].ell,
-                                    batch[k].ele != NULL))
-                            {
+                            if (zuiSetIsMember(src[j].subject, &batch[k])) {
                                 if (!cardinality_only) values[k] = 1.0;
                             } else {
                                 alive &= ~(1U << k);
