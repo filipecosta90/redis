@@ -2932,10 +2932,6 @@ static inline uint32_t zuiMemberHash(zsetopval *val) {
     return val->hash;
 }
 
-/* Find value pointed to by val in the source pointer to by op. When found,
- * return 1 and store its score in *score, unless score is NULL. Return 0
- * otherwise. With 'reuse_hash', compute the member hash on first use and
- * cache it in 'val' for the other inputs. */
 /* Membership of 'val' in a set input. Both the member-by-member loop and the
  * batched probe go through here: they must agree exactly, and deriving the
  * string, its length and its sds-ness in one place is what makes that true. An
@@ -2949,6 +2945,10 @@ static inline int zuiSetIsMember(robj *set, zsetopval *val) {
     return setTypeIsMemberAux(set, str, len, val->ell, val->ele != NULL);
 }
 
+/* Find value pointed to by val in the source pointer to by op. When found,
+ * return 1 and store its score in *score, unless score is NULL. Return 0
+ * otherwise. With 'reuse_hash', compute the member hash on first use and
+ * cache it in 'val' for the other inputs. */
 int zuiFind(zsetopsrc *op, zsetopval *val, double *score, int reuse_hash) {
     if (op->subject == NULL)
         return 0;
